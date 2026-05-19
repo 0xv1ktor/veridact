@@ -1,0 +1,187 @@
+"use client";
+
+import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { genlayerWrite, genlayerRead, waitForTransactionReceipt } from "@/lib/genlayer";
+import { mapToUserFriendlyError, UserFriendlyError } from "@/lib/errors";
+import { LeaderboardMap } from "@/types/room";
+import { useWallet } from "@/context/WalletContext";
+import { ConnectWalletButton } from "@/components/ConnectWalletButton";
+import { CreateRoom } from "@/components/CreateRoom";
+import { Leaderboard } from "@/components/Leaderboard";
+import { ErrorDisplay } from "@/components/ErrorDisplay";
+
+const CONTRACT_ADDRESS = "0x32cF753722140d4C23Ee139df1b9F2BDAc2e042b";
+
+export default function Page() {
+  const router = useRouter();
+  const { address } = useWallet();
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<UserFriendlyError | null>(null);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardMap>({});
+
+  // Load leaderboard on mount (silent errors to avoid startup noise)
+  useEffect(() => {
+    loadLeaderboard().catch((e) => {
+      console.warn("Initial leaderboard load failed (expected if no data yet):", e);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function handleError(source: string, err: any) {
+    const friendlyError = mapToUserFriendlyError(source, err);
+    setError(friendlyError);
+    console.error(`[${source}]`, err);
+  }
+
+  async function createRoom(roomId: string, prompt: string) {
+    setError(null);
+
+    if (!address) {
+      setError({
+        title: "Wallet Required",
+        message: "Connect a wallet before creating a room.",
+        action: "Click Connect Wallet and choose a detected wallet.",
+      });
+      return;
+    }
+
+    if (!roomId.trim()) {
+      setError({
+        title: "Room ID Required",
+        message: "Please enter a Room ID.",
+        action: "Enter a Room ID to continue.",
+      });
+      return;
+    }
+    if (!prompt.trim()) {
+      setError({
+        title: "Prompt Required",
+        message: "Please enter a prompt question.",
+        action: "Enter a question to continue.",
+      });
+      return;
+    }
+
+    try {
+      setStatus("Creating room... Please sign the transaction.");
+      const txHash = await genlayerWrite(CONTRACT_ADDRESS, "create_room", [roomId, prompt]);
+      console.log("Transaction hash:", txHash);
+
+      setStatus("Transaction submitted. Waiting for consensus...");
+
+      try {
+        // Try to wait for transaction receipt
+        await waitForTransactionReceipt(txHash, {
+          interval: 2000,
+          maxRetries: 30,
+        });
+      } catch (receiptError) {
+        console.warn("Receipt polling failed, will verify via contract state:", receiptError);
+      }
+
+      // Verify the room was created by polling contract state
+      // GenLayer AI consensus can take 1-2 minutes
+      let roomData = null;
+      const verifyMaxRetries = 20;
+      const verifyInterval = 5000; // 5s between retries to avoid rate limiting
+
+      for (let i = 0; i < verifyMaxRetries; i++) {
+        setStatus(`Waiting for AI consensus... (${i + 1}/${verifyMaxRetries})`);
+
+        try {
+          roomData = await genlayerRead(CONTRACT_ADDRESS, "get_room", [roomId]);
+          console.log(`Verify attempt ${i + 1}:`, roomData);
+
+          // genlayerRead returns a Map, check size for Maps or keys for objects
+          const hasData = roomData instanceof Map
+            ? roomData.size > 0
+            : roomData && Object.keys(roomData).length > 0;
+
+          if (hasData) {
+            break; // Room found!
+          }
+        } catch (readError) {
+          console.warn(`Read attempt ${i + 1} failed:`, readError);
+        }
+
+        // Wait before retrying
+        await new Promise(resolve => setTimeout(resolve, verifyInterval));
+      }
+
+      const roomCreated = roomData instanceof Map
+        ? roomData.size > 0
+        : roomData && Object.keys(roomData).length > 0;
+
+      if (roomCreated) {
+        setStatus("Room created! Redirecting...");
+        router.push(`/${encodeURIComponent(roomId)}`);
+      } else {
+        setError({
+          title: "Room Creation Timeout",
+          message: "The transaction was sent but the room couldn't be verified.",
+          action: "Wait a moment and try loading the room manually, or try creating again.",
+        });
+      }
+    } catch (e) {
+      console.error("Error creating room:", e);
+      handleError("createRoom", e);
+      setStatus(null);
+    }
+  }
+
+  async function loadLeaderboard() {
+    try {
+      const lb = await genlayerRead(CONTRACT_ADDRESS, "get_leaderboard", []);
+      // genlayerRead returns Maps, convert to plain object
+      const lbObj = lb instanceof Map ? Object.fromEntries(lb) : lb;
+      setLeaderboard(lbObj || {});
+    } catch (e) {
+      // Silently handle leaderboard errors - they're not critical
+      console.warn("Leaderboard load failed:", e);
+      setLeaderboard({});
+    }
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-50 px-4 py-6 text-slate-900 sm:px-6">
+      <div className="mx-auto max-w-6xl space-y-6">
+        <header className="flex flex-col gap-4 border-b border-slate-200 pb-6 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <div className="mb-3 inline-flex rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-indigo-700">
+              GenLayer StudioNet
+            </div>
+            <h1 className="text-4xl font-semibold tracking-tight text-slate-950 sm:text-5xl">
+              Veridact
+            </h1>
+            <p className="mt-3 max-w-2xl text-slate-600">
+              Create a room, collect yes/no votes, and resolve the final answer through AI consensus.
+            </p>
+          </div>
+          <div className="w-full lg:w-[360px]">
+            <ConnectWalletButton />
+          </div>
+        </header>
+
+        {status && (
+          <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-800">
+            {status}
+          </div>
+        )}
+
+        {error && (
+          <ErrorDisplay error={error} onDismiss={() => setError(null)} />
+        )}
+
+        <section className="grid gap-6 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
+          <CreateRoom onCreateRoom={createRoom} />
+
+          <Leaderboard
+            leaderboard={leaderboard}
+            onRefresh={loadLeaderboard}
+          />
+        </section>
+      </div>
+    </main>
+  );
+}
